@@ -9,6 +9,20 @@ function getBaseUrl(env: Env): string {
     : 'https://api.bybit.com';
 }
 
+// Bybit no siempre contesta JSON: un bloqueo geográfico, un 5xx o una página de
+// mantenimiento hacen que res.json() tire un SyntaxError pelado, sin status ni
+// cuerpo, y arriba no queda forma de saber qué pasó. Acá el error trae contexto.
+async function parseJson<T>(res: Response, contexto: string): Promise<T> {
+  const cuerpo = await res.text();
+  try {
+    return JSON.parse(cuerpo) as T;
+  } catch {
+    throw new Error(
+      `${contexto}: respuesta no-JSON (HTTP ${res.status}) — ${cuerpo.slice(0, 200)}`
+    );
+  }
+}
+
 async function hmacSha256(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -45,7 +59,7 @@ async function signedGet<T>(
     },
   });
 
-  const json = await res.json() as { retCode: number; retMsg: string; result: T };
+  const json = await parseJson<{ retCode: number; retMsg: string; result: T }>(res, `Bybit GET ${path}`);
   if (json.retCode !== 0) throw new Error(`Bybit GET ${path}: ${json.retCode} - ${json.retMsg}`);
   return json.result;
 }
@@ -70,7 +84,7 @@ async function signedPost<T>(env: Env, path: string, body: object): Promise<T> {
     body: bodyStr,
   });
 
-  const json = await res.json() as { retCode: number; retMsg: string; result: T };
+  const json = await parseJson<{ retCode: number; retMsg: string; result: T }>(res, `Bybit POST ${path}`);
   if (json.retCode !== 0) throw new Error(`Bybit POST ${path}: ${json.retCode} - ${json.retMsg}`);
   return json.result;
 }
@@ -84,7 +98,7 @@ export async function getKlines(
 ): Promise<Kline[]> {
   const url = `${getBaseUrl(env)}/v5/market/kline?category=spot&symbol=${symbol}&interval=${interval}&limit=${limit}`;
   const res = await fetch(url);
-  const json = await res.json() as { retCode: number; result: { list: string[][] } };
+  const json = await parseJson<{ retCode: number; result: { list: string[][] } }>(res, `Klines ${symbol}`);
   if (json.retCode !== 0) throw new Error(`Klines ${symbol}: ${json.retCode}`);
 
   return json.result.list.reverse().map(k => ({

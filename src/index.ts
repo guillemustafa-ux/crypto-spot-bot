@@ -470,6 +470,25 @@ async function runTradingCycle(env: Env): Promise<void> {
   }
 }
 
+// ── Aviso de ciclo caído ──────────────────────────────────────────────────────
+
+// notifyError vive DENTRO del loop de símbolos, así que una falla anterior —el
+// balance, el contexto de mercado— mataba el ciclo en absoluto silencio: el bot
+// podía estar días sin operar sin que sonara nada. Avisa una vez por hora como
+// mucho: si no, una caída sostenida son 288 mensajes por día.
+async function avisarCicloCaido(env: Env, error: unknown): Promise<void> {
+  console.error('[ciclo] falló antes de procesar símbolos:', error);
+  try {
+    if (await env.SPOT_BOT_KV.get('cycle_error_alert')) return;
+    await env.SPOT_BOT_KV.put('cycle_error_alert', '1', { expirationTtl: 3600 });
+    const token = env.TELEGRAM_BOT_TOKEN.trim();
+    const chatId = env.TELEGRAM_CHAT_ID.trim();
+    await notifyError(token, chatId, 'ciclo completo', String(error));
+  } catch (e) {
+    console.error('[ciclo] tampoco se pudo avisar:', e);
+  }
+}
+
 // ── HTTP handler ──────────────────────────────────────────────────────────────
 
 async function handleFetch(request: Request, env: Env): Promise<Response> {
@@ -646,7 +665,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
 
 export default {
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runTradingCycle(env));
+    ctx.waitUntil(runTradingCycle(env).catch(e => avisarCicloCaido(env, e)));
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {
