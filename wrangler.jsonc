@@ -1,0 +1,20 @@
+{
+  "name": "crypto-spot-bot",
+  "main": "src/index.ts",
+  "compatibility_date": "2024-11-01",
+
+  // KV namespace — run: npx wrangler kv namespace create SPOT_BOT_KV
+  // then replace the id below with the output
+  "kv_namespaces": [
+    {
+      "binding": "SPOT_BOT_KV",
+      "id": "ccb4d782ad804187966cc70520fb1844"
+    }
+  ],
+
+  "triggers": {
+    "crons": [
+      "*/5 * * * *"
+    ]
+  }
+}

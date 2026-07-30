@@ -1,0 +1,6 @@
+BYBIT_API_KEY=tu_valor_aqui
+BYBIT_API_SECRET=tu_valor_aqui
+BYBIT_TESTNET=tu_valor_aqui
+TELEGRAM_BOT_TOKEN=tu_valor_aqui
+TELEGRAM_CHAT_ID=tu_valor_aqui
+ADMIN_TOKEN=tu_admin_token_aqui
