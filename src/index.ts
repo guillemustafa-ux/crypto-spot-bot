@@ -73,6 +73,14 @@ async function deleteHolding(env: Env, symbol: string): Promise<void> {
   await env.SPOT_BOT_KV.delete(`holding_${symbol}`);
 }
 
+// Todo símbolo con holding guardado en KV, esté o no en la selección del ciclo.
+// Es la ÚNICA fuente completa: derivar la lista de mktCtx.activeAlts deja afuera
+// a las monedas que rotaron fuera de su sector y todavía tienen posición abierta.
+async function listHeldSymbols(env: Env): Promise<string[]> {
+  const { keys } = await env.SPOT_BOT_KV.list({ prefix: 'holding_' });
+  return keys.map(k => k.name.slice('holding_'.length)).filter(Boolean);
+}
+
 async function addTrade(env: Env, trade: TradeLog): Promise<void> {
   const trades = await loadTrades(env);
   trades.unshift(trade);
@@ -287,7 +295,8 @@ async function processSymbol(
   symbol: string,
   budgetPct: number,
   totalBudget: number,
-  config: SpotBotConfig
+  config: SpotBotConfig,
+  soloGestion = false
 ): Promise<void> {
   if (MEME_BLACKLIST.has(symbol)) {
     console.warn(`[${symbol}] Meme coin en blacklist — ignorado`);
@@ -335,6 +344,12 @@ async function processSymbol(
     }
   }
 
+  // Símbolo huérfano: tiene posición en KV pero ya no está en la selección del
+  // ciclo. Se le gestiona la salida — todo lo de arriba — pero NUNCA se le abre
+  // una compra nueva: si no, el bot acumularía en monedas que ya descartó.
+  // El corte es explícito y no depende del mínimo de $5 de isQtySufficient.
+  if (soloGestion) return;
+
   // ── ENTRY LOGIC ────────────────────────────────────────────────────────────
   const nextTranche = (holding?.tranchesDeployed ?? 0) + 1;
   if (nextTranche > profile.maxTranches) return; // all tranches deployed
@@ -366,15 +381,14 @@ async function processSymbol(
 
 // ── Daily report ──────────────────────────────────────────────────────────────
 
-async function maybeSendDailyReport(env: Env, config: SpotBotConfig, balance: number): Promise<void> {
+async function maybeSendDailyReport(env: Env, balance: number): Promise<void> {
   const key = `daily_report_${new Date().toISOString().slice(0, 10)}`;
   const sent = await env.SPOT_BOT_KV.get(key);
   if (sent) return;
 
   const metrics = await loadMetrics(env);
-  const allSymbols = ['BTCUSDT', 'ETHUSDT', ...config.gems];
   const holdings: SpotHolding[] = (
-    await Promise.all(allSymbols.map(s => loadHolding(env, s)))
+    await Promise.all((await listHeldSymbols(env)).map(s => loadHolding(env, s)))
   ).filter((h): h is SpotHolding => h !== null);
 
   const token = env.TELEGRAM_BOT_TOKEN.trim();
@@ -386,10 +400,10 @@ async function maybeSendDailyReport(env: Env, config: SpotBotConfig, balance: nu
 
 // ── Exit all positions ────────────────────────────────────────────────────────
 
-async function exitAllPositions(env: Env, config: SpotBotConfig): Promise<string[]> {
-  const mktCtx = (await env.SPOT_BOT_KV.get<MarketContext>('market_ctx', 'json'))
-    ?? { btcDominance: 55, activeAlts: [], activeAltsBySector: {}, cachedAt: 0 };
-  const allSymbols = ['BTCUSDT', 'ETHUSDT', ...mktCtx.activeAlts, ...config.gems];
+async function exitAllPositions(env: Env): Promise<string[]> {
+  // Sobre los holdings reales de KV: "vender todo" tiene que vender TODO,
+  // incluidas las monedas que ya no están en la selección del ciclo.
+  const allSymbols = await listHeldSymbols(env);
   const results: string[] = [];
 
   for (const symbol of allSymbols) {
@@ -424,12 +438,12 @@ async function runTradingCycle(env: Env): Promise<void> {
   const alloc = resolveAllocation(mktCtx.btcDominance, mktCtx.activeAltsBySector, config.altSectors, config.gems);
 
   // Toda moneda con holding abierto debe monitorearse aunque haya rotado fuera
-  // del alloc del ciclo (si no, su SL/TP nunca se evalúa). Se les pasa budget 0:
-  // stopLossPct es fijo por tipo (no depende del budget) y executeBuy corta con
-  // spend 0, así que evalúan salida pero no abren compras nuevas.
-  const held = await env.SPOT_BOT_KV.list({ prefix: 'holding_' });
-  const heldSymbols = held.keys.map(k => k.name.slice('holding_'.length));
-  const symbols = [...new Set([...Object.keys(alloc), ...heldSymbols])];
+  // del alloc del ciclo (si no, su SL/TP nunca se evalúa). Los que quedaron
+  // afuera van en modo solo-gestión: evalúan salida, no abren compras.
+  const activos = Object.keys(alloc);
+  const heldSymbols = await listHeldSymbols(env).catch(() => [] as string[]);
+  const huerfanos = heldSymbols.filter(s => !activos.includes(s));
+  const symbols = [...activos, ...huerfanos];
   const token = env.TELEGRAM_BOT_TOKEN.trim();
   const chatId = env.TELEGRAM_CHAT_ID.trim();
   const enTestnet = isTestnet(env);
@@ -442,7 +456,7 @@ async function runTradingCycle(env: Env): Promise<void> {
   await Promise.allSettled(
     symbols.map(async sym => {
       try {
-        await processSymbol(env, sym, alloc[sym] ?? 0, totalBudget, config);
+        await processSymbol(env, sym, alloc[sym] ?? 0, totalBudget, config, huerfanos.includes(sym));
       } catch (e) {
         const token = env.TELEGRAM_BOT_TOKEN.trim();
         const chatId = env.TELEGRAM_CHAT_ID.trim();
@@ -452,7 +466,7 @@ async function runTradingCycle(env: Env): Promise<void> {
   );
 
   if (now.getUTCHours() === 9 && now.getUTCMinutes() < 5) {
-    await maybeSendDailyReport(env, config, balance);
+    await maybeSendDailyReport(env, balance);
   }
 }
 
@@ -514,9 +528,8 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
       btcDominance: 55, activeAlts: [], activeAltsBySector: {}, cachedAt: 0,
     };
 
-    const allSymbols = ['BTCUSDT', 'ETHUSDT', ...mktCtx.activeAlts, ...config.gems];
     const holdings = (
-      await Promise.all(allSymbols.map(s => loadHolding(env, s)))
+      await Promise.all((await listHeldSymbols(env)).map(s => loadHolding(env, s)))
     ).filter((h): h is SpotHolding => h !== null);
 
     // Fetch current prices for holdings
@@ -546,9 +559,8 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
     const metrics = await loadMetrics(env);
     const mktCtx = (await env.SPOT_BOT_KV.get<MarketContext>('market_ctx', 'json'))
       ?? { btcDominance: 55, activeAlts: [], activeAltsBySector: {}, cachedAt: 0 };
-    const allSymbols = ['BTCUSDT', 'ETHUSDT', ...mktCtx.activeAlts, ...config.gems];
     const holdings = (
-      await Promise.all(allSymbols.map(s => loadHolding(env, s)))
+      await Promise.all((await listHeldSymbols(env)).map(s => loadHolding(env, s)))
     ).filter((h): h is SpotHolding => h !== null);
     return json({ balance, paused: config.paused, capitalCap: config.capitalCap, holdings, metrics, mktCtx, isTestnet: isTestnet(env) });
   }
@@ -580,10 +592,8 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
 
   // Bear market — liquidate ETH + alts, hold BTC
   if (method === 'POST' && url.pathname === '/bear-market') {
-    const config = await loadConfig(env);
-    const mktCtx = (await env.SPOT_BOT_KV.get<MarketContext>('market_ctx', 'json'))
-      ?? { btcDominance: 55, activeAlts: [], activeAltsBySector: {}, cachedAt: 0 };
-    const allSymbols = ['BTCUSDT', 'ETHUSDT', ...mktCtx.activeAlts, ...config.gems];
+    // Sobre los holdings reales: executeBearMarket ya deja BTC afuera.
+    const allSymbols = await listHeldSymbols(env);
     const tkn = env.TELEGRAM_BOT_TOKEN.trim();
     const cid = env.TELEGRAM_CHAT_ID.trim();
     const testnet = isTestnet(env);
@@ -599,8 +609,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
 
   // Master exit — sells all holdings at market
   if (method === 'POST' && url.pathname === '/exit-all') {
-    const config = await loadConfig(env);
-    const results = await exitAllPositions(env, config);
+    const results = await exitAllPositions(env);
     return json({ ok: true, results });
   }
 
